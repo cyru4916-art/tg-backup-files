@@ -1,0 +1,288 @@
+TELEGRAM RICH MESSAGES (Bot API 10.1) — Hermes Agent
+=====================================================
+Skill: telegram-rich-messages  v2.1.0
+Diverifikasi dari kode (bukan dokumentasi).
+Sumber: plugins/platforms/telegram/adapter.py (v0.21.2)
+        tests/gateway/test_telegram_rich_messages.py
+Di mana dokumen lama bertentangan dengan kode, KODE yang menang.
+=====================================================
+
+
+1. KONFIGURASI
+--------------
+
+platforms:
+  telegram:
+    extra:
+      rich_messages: true      # WAJIB - mengaktifkan jalur sendRichMessage
+      rich_drafts: false       # biarkan false kecuali butuh preview streaming rich
+
+Pasang lewat CLI (aman, tidak kena guard config):
+
+  hermes config set platforms.telegram.extra.rich_messages true
+  hermes config set platforms.telegram.extra.rich_drafts false
+  hermes gateway restart
+
+[KOREKSI PATH] Sebagian dokumen menulis "gateway.platforms.telegram.extra".
+Yang benar-benar dibaca adapter adalah "platforms.telegram.extra"
+(adapter membaca self.config.extra).
+Verifikasi: hermes config get platforms.telegram.extra
+
+Default rich_messages: false disengaja: tabel native lebih sulit di-copy
+sebagai plain text (nyeri buat snippet perintah & handoff mobile).
+Nyalakan = tukar kemudahan-copy dengan keindahan render. Bukan bug.
+
+
+2. KAPAN RICH DIPAKAI (TRIGGER)
+-------------------------------
+
+Rich HANYA untuk balasan final / pesan baru, dan HANYA kalau isinya
+salah satu dari ini (_needs_rich_rendering):
+
+  - Tabel pipe        -> ada baris separator tabel (| :--- | --- |)
+  - Task list GFM     -> "- [ ]" / "- [x]" di awal baris
+  - Collapsible       -> "<details>" / "<summary>" di awal baris
+  - Math blok         -> mengandung "$$"
+
+Prosa biasa, bold/italic, list simpel -> TETAP jalur legacy MarkdownV2.
+Ini disengaja: demi konsistensi berat huruf & spasi antar-klien.
+Jadi jangan heran kalau pesan teks biasa tidak jadi "rich".
+
+
+3. SINTAKS YANG DIDUKUNG
+------------------------
+
+A. Collapsible / dropdown
+
+  <details>
+  <summary>Judul (klik buka/tutup)</summary>
+
+  Isi tersembunyi.
+  - Poin 1
+  - Poin 2
+  </details>
+
+  Tag <details>/<summary> HARUS di awal baris supaya terdeteksi.
+
+B. Tabel grid native
+
+  | Fitur   | Status | Ket.         |
+  | :------ | :----- | :----------- |
+  | Gateway | Active | native table |
+
+  Butuh baris separator (---). Tanpa itu, bukan tabel.
+
+C. Task list
+
+  - [x] selesai
+  - [ ] belum
+
+D. Math LaTeX
+
+  $$f(x) = \int_{0}^{\infty} \frac{x^3}{e^x - 1}\,dx = \frac{\pi^4}{15}$$
+
+
+4. DUA GUARD CRASH (PALING PENTING - tak ada di dokumen lama)
+-------------------------------------------------------------
+
+Adapter SENGAJA menolak jalur rich untuk dua bentuk ini. Kalau kena,
+pesan DIAM-DIAM balik ke teks mentah - bukan config salah, tapi proteksi
+crash. Jangan buang waktu debug.
+
+Guard 1 - Math di dalam <details> -> crash Telegram Desktop
+  $$, \[ \], \( \), atau \sum \frac \alpha \int \sqrt \lim \infty dsb
+  DI DALAM blok <details> memicu crash Telegram Desktop 6.9.1
+  (tdesktop#30808). Bot API tetap menerimanya - jadi Hermes membatalkan
+  rich lebih awal.
+  ATURAN: pisahkan math dari <details>. Math di luar <details> = aman.
+
+Guard 2 - Teks CJK -> glyph tumpang-tindih
+  Teks CJK (Hiragana/Katakana, CJK Ext A, CJK Unified, Hangul, CJK Compat,
+  astral Han) bikin glyph overlap di Telegram Mac/Desktop (#47653).
+  Jalur legacy render bersih, jadi rich di-skip.
+  ATURAN: konten berbahasa Mandarin/Jepang/Korea -> jangan harap rich,
+  dan itu normal.
+
+Guard lain:
+  - Kosong / hanya spasi                        -> legacy
+  - > 32.768 karakter (RICH_MESSAGE_MAX_CHARS)  -> legacy chunking
+  - Bot tidak async-capable                     -> legacy
+  - Metadata "expect_edits"                     -> legacy
+    (pesan yang akan di-edit saat streaming; preview harus lahir
+     non-rich sampai finalize)
+
+
+5. NORMALISASI NEWLINE (penting, sering bikin bingung)
+------------------------------------------------------
+
+Markdown standar memperlakukan \n tunggal sebagai soft break -> di
+sendRichMessage baris menyatu jadi satu paragraf. Adapter memperbaikinya
+(_rich_normalize_linebreaks):
+
+  - \n tunggal    -> hard break ("  \n", dua spasi + newline)
+  - \n\n paragraf -> dibiarkan
+  - Blok kode berpagar dan blok tabel pipe -> dibiarkan VERBATIM
+    (tidak disisipi spasi, agar pipa tabel tak rusak)
+
+Artinya: output multi-baris tetap multi-baris; tabel tetap tabel.
+
+
+6. PERILAKU FALLBACK
+--------------------
+
+Hermes tidak pernah menghilangkan pesan:
+
+  Kondisi                          Aksi
+  -------------------------------  ---------------------------------------
+  Error permanen (BadRequest)      fallback ke MarkdownV2 - pesan terkirim
+  Endpoint tidak ada (PTB/404)     fallback + LATCH rich off (tak coba lagi)
+  Error transient (network/timeout) TIDAK resend legacy (cegah duplikat)
+                                   -> success=False
+
+Kalau tabel tak jadi grid padahal rich_messages: true, cek:
+  (1) isinya memang trigger?
+  (2) kena guard crash?
+  (3) kena latch-off dari error sebelumnya? Restart gateway melepas latch.
+
+
+7. STREAMING DRAFT (rich_drafts)
+--------------------------------
+
+  false (default): preview streaming PLAIN (legacy), lalu balasan final
+                   RICH via sendRichMessage. Direkomendasikan.
+  true           : preview pakai sendRichMessageDraft - tapi Telegram
+                   Desktop/macOS bisa overlay frame rich sampai chat
+                   redraw (flicker).
+  - Draft HANYA DM; grup/topik otomatis fallback ke edit-based.
+  - Gagal capability -> draft latch off, frame itu jatuh ke legacy.
+
+
+8. FALLBACK MARKDOWNV2 (saat rich tak tersedia)
+-----------------------------------------------
+
+MarkdownV2 tak punya tabel. Adapter menormalkan:
+
+  - Tabel kecil (2-4 kolom)  -> row-group bullets (heading bold + "Kolom: nilai")
+  - Tabel besar/lebar        -> fenced code block dengan kolom rapi
+
+
+9. pretty_tables - JANGAN DIPERCAYA BUTA
+-----------------------------------------
+
+Dokumen Hermes menyebut telegram.pretty_tables: false untuk mematikan
+normalisasi tabel. NAMUN di kode v0.21.2 key ini TIDAK ADA
+implementasinya (hanya muncul di file dokumentasi, bukan .py).
+Perlakukan sebagai tidak berfungsi sampai terbukti sebaliknya.
+
+
+10. PITFALLS
+------------
+
+1. Copy-paste: tabel native sulit di-copy sebagai plain text di klien
+   lama. Kalau user butuh copy-text, matikan rich_messages.
+2. Guard senyap: math-dalam-details & CJK mematikan rich tanpa peringatan.
+   Cek ini dulu sebelum lapor bug.
+3. Trigger ketat: prosa biasa tidak jadi rich. Jangan tes pakai kalimat polos.
+4. Config guard: agent TIDAK BISA menulis config.yaml mentah (diblok).
+   Gunakan "hermes config set ..." - jalur resmi yang aman & bisa diaudit.
+5. Restart wajib setelah ubah config.
+
+
+11. TES CEPAT (menghindari kedua guard)
+---------------------------------------
+
+  | A | B |
+  | :--- | :--- |
+  | 1 | 2 |
+
+  - [x] ceklis
+
+Tanpa <details>, tanpa math, tanpa CJK. Kalau tabel jadi grid ->
+jalur rich penuh bekerja.
+
+
+12. FITUR NON-TRIGGER YANG IKUT TER-RENDER
+------------------------------------------
+
+Begitu sebuah pesan masuk jalur rich (karena punya salah satu dari 4
+trigger), konstruk Markdown lain di pesan yang SAMA juga ikut ter-render
+native - meski bukan trigger sendiri.
+
+  STATUS VERIFIKASI: dilaporkan lolos di klien oleh pengguna pada tes
+  lengkap 9 fitur (satu pesan berisi tabel + task list + details + math +
+  heading + blockquote + nested list + inline formatting + link).
+  Ini LAPORAN PENGGUNA, bukan verifikasi independen dari kode - adapter
+  hanya punya 4 trigger eksplisit (_needs_rich_rendering), sisanya
+  diserahkan ke parser Telegram.
+
+  Fitur                                Trigger sendiri?  Ikut ter-render?
+  -----------------------------------  -----------------  ----------------
+  Heading # / ## / ###                 tidak              ya (laporan)
+  Blockquote >                         tidak              ya (laporan)
+  Nested list (indentasi)              tidak              ya (laporan)
+  Tebal / miring / inline code         tidak              ya (laporan)
+  Link [teks](url)                     tidak              ya (laporan)
+  Tabel / task list / details / math   YA                 ya
+
+  INFERENSI (belum diuji terpisah): kalau pesan TANPA satu pun trigger,
+  ia jatuh ke legacy MarkdownV2 - dan di jalur itu heading kemungkinan
+  muncul sebagai teks "##" mentah. Ini turunan dari desain
+  (_needs_rich_rendering cuma deteksi 4 bentuk), belum diverifikasi
+  langsung.
+
+
+13. JEBAKAN SAAT MENYUSUN TES
+-----------------------------
+
+Jangan campur dua bentuk yang kena guard dalam satu pesan tes kalau mau
+menilai fitur lain - guard mematikan SELURUH PESAN, bukan cuma bagiannya:
+
+  - X  Math DI DALAM <details>      -> seluruh pesan balik ke legacy
+  - X  Ada satu karakter CJK di mana pun -> seluruh pesan balik ke legacy
+
+Pisahkan tes: details TANPA math, dan nol teks CJK.
+
+
+PETA KODE (UNTUK DEBUG)
+-----------------------
+
+  Simbol                                        Lokasi            Fungsi
+  --------------------------------------------  ----------------  ---------------------------
+  _needs_rich_rendering                         adapter.py ~1248  pilih rich vs legacy
+  _rich_content_ok                              adapter.py ~1270  guard crash/limit
+  _rich_eligible                                adapter.py ~1280  gabungan semua syarat
+  _rich_message_payload                         adapter.py ~1317  payload + normalisasi NL
+  _has_telegram_desktop_details_math_crash_shape adapter.py ~1233 guard math-dalam-details
+  _has_telegram_desktop_cjk_rich_garble_shape   adapter.py ~1238  guard CJK
+  RICH_MESSAGE_MAX_CHARS                        adapter.py 376    cap 32.768
+  _try_send_rich / _try_edit_rich               adapter.py ~1404 / ~1457  kirim / edit rich
+  convert_table_to_bullets                      gateway/platforms/helpers.py ~174  fallback tabel
+
+
+=====================================================
+HASIL VERIFIKASI (sesi ini)
+=====================================================
+  Diuji dari KODE (deterministik):
+    - _needs_rich_rendering + guard -> routing benar
+    - sendRichMessage dari Bot API  -> ok
+
+  Dilaporkan di KLIEN oleh pengguna (bukan verifikasi mandiri):
+    - Tabel pipe        -> grid native     (KEBUKTI)
+    - Task list - [x]   -> checkbox        (KEBUKTI)
+    - <details> tanpa math -> dropdown     (KEBUKTI)
+    - Math blok $$      -> render LaTeX    (KEBUKTI)
+    - Heading           -> ter-render      (KEBUKTI)
+    - Blockquote        -> ter-render      (KEBUKTI)
+    - Nested list       -> ter-render      (KEBUKTI)
+    - Inline formatting -> ter-render      (KEBUKTI)
+    - Link              -> ter-render      (KEBUKTI)
+
+  Diuji dari KODE (guard bekerja):
+    - Math di dalam <details> -> dipaksa legacy
+    - Teks CJK                -> dipaksa legacy
+
+Catatan: "tanpa Telegram Premium" TIDAK diverifikasi dari kode -
+diperlakukan netral.
+
+Skill terkait: telegram-advanced-config (semua knob config Telegram)
+=====================================================
